@@ -1,0 +1,110 @@
+# Edit runner (public only while a job runs: GitHub gives public repos the 4-core machines; private when idle).
+# Holds only this code. Every file it reads or writes is a locked bundle (AES-256-GCM, key = secret BOX_KEY) in the
+# release "store": the craft (tools, brand, fonts), the job (edit data, pictures, music) and the outputs. Sources come
+# from Drive. Public logs print step names and times only; the job's own log is locked with the outputs. No artifacts.
+#   inputs: job = random id, craft / data = asset names in "store"
+name: edit
+run-name: ${{ inputs.job }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job: { description: "random job id", required: true }
+      craft: { description: "craft bundle (release store)", required: true }
+      data: { description: "job bundle (release store)", required: true }
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ inputs.job }}
+
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BOX_KEY: ${{ secrets.BOX_KEY }}
+      JOB: ${{ inputs.job }}
+      PYTHONUNBUFFERED: "1"
+      DO_NOT_TRACK: "1"
+      HYPERFRAMES_NO_TELEMETRY: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - name: Start clock
+        run: echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+
+      - uses: actions/setup-node@v5
+        with: { node-version: "24" }
+
+      - name: Unlock craft and job
+        run: |
+          set -e
+          python -m pip install -q cryptography
+          mkdir -p "$RUNNER_TEMP/in" w
+          for a in "${{ inputs.craft }}" "${{ inputs.data }}"; do
+            gh release download store -R "$GITHUB_REPOSITORY" -p "$a" -D "$RUNNER_TEMP/in" --clobber
+            python box.py unlock "$RUNNER_TEMP/in/$a" "$RUNNER_TEMP/in/b.tar"
+            tar -xf "$RUNNER_TEMP/in/b.tar" -C w && rm "$RUNNER_TEMP/in/b.tar" "$RUNNER_TEMP/in/$a"
+          done
+          cd w && find . -type f -exec touch -d "2026-01-01 00:00:00" {} +
+          echo "unlocked"
+
+      - name: Whisper model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-v1
+
+      - name: Tools
+        timeout-minutes: 20
+        working-directory: w
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/ff"
+          if timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" \
+               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz; then
+            tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
+            sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
+          else
+            sudo apt-get -qq update > /dev/null; sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
+          fi
+          PIP=$(python -c "import json;print(' '.join(json.load(open('_job.json')).get('pip',[])))")
+          if [ -n "$PIP" ]; then for i in 1 2 3; do python -m pip install -q --timeout 60 $PIP > /dev/null && break; sleep 5; done; fi
+          for d in $(python -c "import json;print(' '.join(json.load(open('_job.json')).get('npm',[])))"); do
+            (cd "$d" && timeout 600 npm ci --no-audit --no-fund > /dev/null 2>&1)
+          done
+          echo "cpus $(nproc), ram $(free -g | awk '/Mem/{print $2}') GB, setup $(( $(date +%s) - T0 ))s"
+
+      - name: Edit (output kept private)
+        working-directory: w
+        run: |
+          mkdir -p .box/logs; LOG=".box/logs/$JOB.log"
+          CMD=$(python -c "import json;print(json.load(open('_job.json'))['run'])")
+          START=$(date +%s)
+          set +e; bash -c "$CMD" > "$LOG" 2>&1; CODE=$?; set -e
+          echo "exit $CODE after $(( ($(date +%s) - START) / 60 )) min, whole run $(( ($(date +%s) - T0) / 60 )) min" | tee -a "$LOG"
+          exit $CODE
+
+      - name: Lock and store outputs
+        if: always()
+        working-directory: w
+        run: |
+          python - <<'EOF'
+          import glob, json, os, tarfile
+          job = json.load(open("_job.json")) if os.path.exists("_job.json") else {}
+          files = [f for pat in job.get("fetch", []) for f in glob.glob(pat, recursive=True) if os.path.isfile(f)]
+          files += glob.glob(".box/logs/*.log")
+          with tarfile.open("out.tar", "w") as t:
+              for f in sorted(set(files)): t.add(f)
+          print(len(set(files)), "output files")
+          EOF
+          python ../box.py lock out.tar "$RUNNER_TEMP/o-$JOB.bin" && rm out.tar
+          gh release upload store "$RUNNER_TEMP/o-$JOB.bin" -R "$GITHUB_REPOSITORY" --clobber
+          echo "stored"
