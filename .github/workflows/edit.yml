@@ -77,7 +77,8 @@ jobs:
           # the note changed). The runner keeps its own copy in the store (BtbN deletes old builds).
           FF="${{ inputs.ffmpeg }}"; FFA="ffmpeg-$FF.tar.xz"; mkdir -p "$RUNNER_TEMP/ff"
           if ! gh release download store -R "$GITHUB_REPOSITORY" -p "$FFA" -D "$RUNNER_TEMP/ff" 2>/dev/null; then
-            N=$(gh release view "$FF" -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep -E 'linux64-gpl-[0-9.]+\.tar\.xz$' | grep -v shared | head -1)
+            # the newest numbered release line in that build (n9.x on 4 Dec; "latest" = the same line)
+            N=$(gh release view "$FF" -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep -E '^ffmpeg-n[0-9.]+-.*-linux64-gpl-[0-9.]+\.tar\.xz$' | sort -V | tail -1)
             gh release download "$FF" -R BtbN/FFmpeg-Builds -p "$N" -D "$RUNNER_TEMP/ff"
             mv "$RUNNER_TEMP/ff/$N" "$RUNNER_TEMP/ff/$FFA"
             gh release upload store "$RUNNER_TEMP/ff/$FFA" -R "$GITHUB_REPOSITORY" --clobber
