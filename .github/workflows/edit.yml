@@ -12,6 +12,7 @@ on:
       job: { description: "random job id", required: true }
       craft: { description: "craft bundle (release store)", required: true }
       data: { description: "job bundle (release store)", required: true }
+      ffmpeg: { description: "BtbN build tag (pinned)", default: "autobuild-2026-12-04-12-45" }
 
 permissions:
   contents: write
@@ -72,14 +73,18 @@ jobs:
         working-directory: w
         run: |
           set -e
-          mkdir -p "$RUNNER_TEMP/ff"
-          if timeout 180 curl -sL --fail --retry 3 -o "$RUNNER_TEMP/ff/ff.tar.xz" \
-               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz; then
-            tar -xf "$RUNNER_TEMP/ff/ff.tar.xz" -C "$RUNNER_TEMP/ff" --strip-components=1
-            sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
-          else
-            sudo apt-get -qq update > /dev/null; sudo apt-get -qq install -y --no-install-recommends ffmpeg > /dev/null
+          # ffmpeg PINNED to one dated build (the same encoder every day, so a re-render after a note changes only what
+          # the note changed). The runner keeps its own copy in the store (BtbN deletes old builds).
+          FF="${{ inputs.ffmpeg }}"; FFA="ffmpeg-$FF.tar.xz"; mkdir -p "$RUNNER_TEMP/ff"
+          if ! gh release download store -R "$GITHUB_REPOSITORY" -p "$FFA" -D "$RUNNER_TEMP/ff" 2>/dev/null; then
+            N=$(gh release view "$FF" -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name' | grep -E 'linux64-gpl-[0-9.]+\.tar\.xz$' | grep -v shared | head -1)
+            gh release download "$FF" -R BtbN/FFmpeg-Builds -p "$N" -D "$RUNNER_TEMP/ff"
+            mv "$RUNNER_TEMP/ff/$N" "$RUNNER_TEMP/ff/$FFA"
+            gh release upload store "$RUNNER_TEMP/ff/$FFA" -R "$GITHUB_REPOSITORY" --clobber
           fi
+          tar -xf "$RUNNER_TEMP/ff/$FFA" -C "$RUNNER_TEMP/ff" --strip-components=1
+          sudo cp "$RUNNER_TEMP/ff/bin/ffmpeg" "$RUNNER_TEMP/ff/bin/ffprobe" /usr/local/bin/
+          ffmpeg -version | head -1
           PIP=$(python -c "import json;print(' '.join(json.load(open('_job.json')).get('pip',[])))")
           if [ -n "$PIP" ]; then for i in 1 2 3; do python -m pip install -q --timeout 60 $PIP > /dev/null && break; sleep 5; done; fi
           for d in $(python -c "import json;print(' '.join(json.load(open('_job.json')).get('npm',[])))"); do
