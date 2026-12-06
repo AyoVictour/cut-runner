@@ -49,10 +49,15 @@ jobs:
           python -m pip install -q cryptography
           mkdir -p "$RUNNER_TEMP/in" w
           for a in "${{ inputs.craft }}" "${{ inputs.data }}"; do
-            gh release download store -R "$GITHUB_REPOSITORY" -p "$a" -D "$RUNNER_TEMP/in" --clobber
-            python box.py unlock "$RUNNER_TEMP/in/$a" "$RUNNER_TEMP/in/b.tar"
-            tar -xf "$RUNNER_TEMP/in/b.tar" -C w && rm "$RUNNER_TEMP/in/b.tar" "$RUNNER_TEMP/in/$a"
+            gh release download store -R "$GITHUB_REPOSITORY" -p "$a-*of*.bin" -D "$RUNNER_TEMP/in" --clobber
+            set -- "$RUNNER_TEMP/in/$a"-*of*.bin
+            WANT=$(basename "$1" | sed -E 's/.*of([0-9]+)\.bin/\1/' | sed 's/^0*//')
+            [ "$#" -eq "$WANT" ] || { echo "bundle incomplete: $# of $WANT pieces"; exit 1; }
+            cat $(ls "$RUNNER_TEMP/in/$a"-*of*.bin | sort) > "$RUNNER_TEMP/in/b.bin" && rm "$RUNNER_TEMP/in/$a"-*of*.bin
+            python box.py unlock "$RUNNER_TEMP/in/b.bin" "$RUNNER_TEMP/in/b.tar"
+            tar -xf "$RUNNER_TEMP/in/b.tar" -C w && rm "$RUNNER_TEMP/in/b.tar" "$RUNNER_TEMP/in/b.bin"
           done
+          cp fingerprint.py w/.fingerprint.py
           cd w && find . -type f -exec touch -d "2026-01-01 00:00:00" {} +
           echo "unlocked"
 
@@ -96,15 +101,22 @@ jobs:
         if: always()
         working-directory: w
         run: |
+          # o-<job>.bin = small outputs + log (what the laptop or bot reads); f-<job>.bin = big files kept in the store
           python - <<'EOF'
           import glob, json, os, tarfile
           job = json.load(open("_job.json")) if os.path.exists("_job.json") else {}
-          files = [f for pat in job.get("fetch", []) for f in glob.glob(pat, recursive=True) if os.path.isfile(f)]
-          files += glob.glob(".box/logs/*.log")
-          with tarfile.open("out.tar", "w") as t:
-              for f in sorted(set(files)): t.add(f)
-          print(len(set(files)), "output files")
+          def pack(pats, name, extra=()):
+              files = sorted({f for p in pats for f in glob.glob(p, recursive=True) if os.path.isfile(f)} | set(extra))
+              if files:
+                  with tarfile.open(name, "w") as t:
+                      for f in files: t.add(f)
+              print(name, len(files), "files")
+          pack(job.get("fetch", []), "out.tar", glob.glob(".box/logs/*.log"))
+          pack(job.get("keep", []), "keep.tar")
           EOF
-          python ../box.py lock out.tar "$RUNNER_TEMP/o-$JOB.bin" && rm out.tar
-          gh release upload store "$RUNNER_TEMP/o-$JOB.bin" -R "$GITHUB_REPOSITORY" --clobber
+          for k in o:out f:keep; do
+            [ -f "${k#*:}.tar" ] || continue
+            python ../box.py lock "${k#*:}.tar" "$RUNNER_TEMP/${k%%:*}-$JOB.bin" && rm "${k#*:}.tar"
+            gh release upload store "$RUNNER_TEMP/${k%%:*}-$JOB.bin" -R "$GITHUB_REPOSITORY" --clobber
+          done
           echo "stored"
